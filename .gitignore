@@ -1,0 +1,8 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# 运行时数据（Docker 用 named volume，本地用 ./data）
+data/

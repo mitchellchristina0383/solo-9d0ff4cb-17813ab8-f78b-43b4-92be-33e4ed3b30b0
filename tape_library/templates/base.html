@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}磁带库盘点台{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="{{ url_for('index') }}">磁带库盘点台</a>
+    <nav>
+      <a href="{{ url_for('index') }}">目录与段</a>
+      <a href="{{ url_for('demo_page') }}">演示步骤</a>
+    </nav>
+    <span class="tag">本地 flask · 只追加磁盘段</span>
+  </header>
+
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% if messages %}
+      <div class="flashes">
+        {% for category, message in messages %}
+          <p class="flash {{ category }}">{{ message }}</p>
+        {% endfor %}
+      </div>
+    {% endif %}
+  {% endwith %}
+
+  <main>
+    {% block content %}{% endblock %}
+  </main>
+
+  <footer class="foot">
+    <p>演示数据与真实目录分开存放：所有登记先写入追加段，归并只在写盘成功后替换清单。</p>
+    {% if demo_mode %}
+      <form method="post" action="{{ url_for('api_demo_reset') }}" onsubmit="return confirm('重置演示数据会清空本次操作，确定继续？')">
+        <button class="link danger" type="submit">重置演示数据</button>
+      </form>
+    {% endif %}
+  </footer>
+
+  <div id="toast" class="toast" hidden></div>
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

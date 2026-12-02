@@ -1,0 +1,172 @@
+{% extends "base.html" %}
+{% block title %}磁带库盘点台{% endblock %}
+{% block content %}
+
+<section class="grid two">
+  <div class="card">
+    <h2>按条码查货架</h2>
+    <form class="row" method="get" action="{{ url_for('index') }}">
+      <input name="barcode" value="{{ barcode }}" placeholder="例如 TAPE-0002" autocomplete="off" required>
+      <button type="submit">查带</button>
+    </form>
+    <p class="hint">查询只读，不会改动目录。支持直接访问 <code>/tapes/&lt;条码&gt;</code>。</p>
+
+    {% if tape_not_found %}
+      <div class="notice warn">目录中没有条码 <strong>{{ barcode }}</strong> 的任何记录。</div>
+    {% endif %}
+
+    {% if tape %}
+      <div class="tape-card">
+        <p class="barcode">{{ tape.barcode }}</p>
+        {% if tape.status == 'retired' %}
+          <p><span class="pill retired">已退役</span> 退役时间 {{ tape.ts }}</p>
+          <p class="hint">退役是终态：即使更早的段里还有库位，也不会重新出现。</p>
+        {% else %}
+          <p><span class="pill placed">在架</span> 货架 <strong class="shelf">{{ tape.shelf }}</strong></p>
+          <p class="hint">最后变动 {{ tape.ts }}（seq {{ tape.seq }}）</p>
+        {% endif %}
+
+        <form class="inline-form" id="place-form">
+          <input type="hidden" name="barcode" value="{{ tape.barcode }}">
+          <label>登记库位
+            <input name="shelf" placeholder="例如 A-04-03" maxlength="80" required>
+          </label>
+          <label>值班员
+            <input name="operator" value="值班员" maxlength="80">
+          </label>
+          <button type="submit">追加登记</button>
+        </form>
+
+        <form class="inline-form" id="retire-form">
+          <input type="hidden" name="barcode" value="{{ tape.barcode }}">
+          <label>退役备注
+            <input name="note" placeholder="可选" maxlength="240">
+          </label>
+          <label>值班员
+            <input name="operator" value="值班员" maxlength="80">
+          </label>
+          <button type="submit" class="danger">登记退役</button>
+        </form>
+
+        <h3>变动历史（全部保留）</h3>
+        <ul class="history">
+          {% for e in tape.history %}
+            <li>
+              <span class="seq">#{{ e.seq }}</span>
+              {% if e.type == 'location' %}<span class="pill placed">移架</span> {{ e.shelf }}
+              {% elif e.type == 'retire' %}<span class="pill retired">退役</span>{{ e.note or '退役' }}
+              {% else %}<span class="pill">{{ e.type }}</span>{% endif %}
+              <span class="meta">{{ e.ts }} · {{ e.operator or '值班员' }}</span>
+            </li>
+          {% endfor %}
+        </ul>
+      </div>
+    {% endif %}
+  </div>
+
+  <div class="card">
+    <h2>目录概况</h2>
+    <div class="stats">
+      <div><label>段</label><strong>{{ summary.segment_count }}</strong></div>
+      <div><label>记录</label><strong>{{ summary.record_count }}</strong></div>
+      <div><label>在架条码</label><strong>{{ summary.placed_count }}</strong></div>
+      <div><label>退役条码</label><strong>{{ summary.retired_count }}</strong></div>
+      <div><label>进行中盘点</label><strong>{{ summary.open_inventory_count }}</strong></div>
+      <div><label>最后序号</label><strong>{{ summary.last_seq }}</strong></div>
+    </div>
+    {% if summary.warnings %}
+      <div class="notice warn">
+        {% for w in summary.warnings %}<p>{{ w }}</p>{% endfor %}
+      </div>
+    {% endif %}
+    <p class="hint">登记按顺序写入当前写入段（只追加）；查带总是按整个目录解析，退役为终态。</p>
+  </div>
+</section>
+
+<section class="card">
+  <div class="card-head">
+    <h2>磁盘段与归并</h2>
+    <form method="post" action="{{ url_for('api_seal') }}" class="row" id="seal-form">
+      <button type="submit" class="secondary">封存当前写入段</button>
+    </form>
+  </div>
+  <p class="hint">归并只能选择相邻两段。归并会删除段内被较新记录覆盖的条目；退役磁带的最早一条退役记录保留，任何旧库位都不会复活。</p>
+
+  <table class="segments">
+    <thead>
+      <tr><th>#</th><th>段 ID</th><th>状态</th><th>条目</th><th>创建</th><th>封存</th><th>盘点保护</th></tr>
+    </thead>
+    <tbody>
+      {% for seg in segments %}
+        <tr class="{{ 'active-row' if seg.status == 'active' else '' }}">
+          <td>{{ loop.index }}</td>
+          <td><code>{{ seg.id }}</code></td>
+          <td>
+            {% if seg.status == 'active' %}<span class="pill active">写入段</span>
+            {% else %}<span class="pill sealed">已封存</span>{% endif %}
+          </td>
+          <td>{{ seg.entry_count }}</td>
+          <td>{{ seg.created_at }}</td>
+          <td>{{ seg.sealed_at or '—' }}</td>
+          <td>
+            {% if seg.is_protected %}
+              {% for inv in seg.protected_by %}<span class="pill protected" title="盘点快照仍引用">{{ inv }}</span>{% endfor %}
+            {% else %}—{% endif %}
+          </td>
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  {% if pairs %}
+    <h3>可选的相邻段</h3>
+    <div class="pairs">
+      {% for pair in pairs %}
+        <div class="pair {{ 'eligible' if pair.eligible else 'blocked' }}">
+          <span class="pair-ids"><code>{{ pair.left }}</code> + <code>{{ pair.right }}</code></span>
+          {% if pair.eligible %}
+            <button class="merge-btn" data-left="{{ pair.left }}" data-right="{{ pair.right }}">归并这两段</button>
+            <button class="merge-btn secondary" data-left="{{ pair.left }}" data-right="{{ pair.right }}" data-simulate="1">演示写盘失败</button>
+          {% else %}
+            <span class="hint">含空段，暂不可归并</span>
+          {% endif %}
+        </div>
+      {% endfor %}
+    </div>
+  {% else %}
+    <p class="hint">当前只有一段，无法归并。</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <div class="card-head">
+    <h2>盘点</h2>
+    <form class="row" id="inventory-start-form">
+      <input name="operator" value="值班员" maxlength="80" placeholder="值班员">
+      <button type="submit">开始盘点</button>
+    </form>
+  </div>
+  <p class="hint">开始盘点只记录当时的段引用与序号（seq 栅栏），不复制目录条目；盘点期间仍可正常查带、移架、退役和归并。</p>
+
+  {% if inventories %}
+    <table class="inventories">
+      <thead><tr><th>盘点</th><th>状态</th><th>开始</th><th>结束</th><th>开始目录条码数</th><th></th></tr></thead>
+      <tbody>
+        {% for inv in inventories %}
+          <tr>
+            <td><code>{{ inv.id }}</code></td>
+            <td>{% if inv.status == 'open' %}<span class="pill active">进行中</span>{% else %}<span class="pill sealed">已结束</span>{% endif %}</td>
+            <td>{{ inv.created_at }}</td>
+            <td>{{ inv.closed_at or '—' }}</td>
+            <td>{{ inv.expected_count }}</td>
+            <td><a href="{{ url_for('inventory_page', inv_id=inv.id) }}">打开盘点</a></td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p class="hint">还没有盘点会话。</p>
+  {% endif %}
+</section>
+
+{% endblock %}

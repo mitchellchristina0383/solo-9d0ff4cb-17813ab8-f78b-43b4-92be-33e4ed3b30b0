@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block title %}演示步骤{% endblock %}
+{% block content %}
+
+<section class="card">
+  <h2>网页演示路径</h2>
+  <p class="hint">以下步骤都可以在一个浏览器里完成。每一步的结果都会写入不可变段文件，可以随时重置演示数据重新来一遍。</p>
+
+  <ol class="steps">
+    <li>
+      <h3>按条码查货架</h3>
+      <p>在首页输入 <code>TAPE-0002</code>，看到当前库位 <code>A-04-03</code>，历史里保留两次移架记录。</p>
+    </li>
+    <li>
+      <h3>登记移架与退役</h3>
+      <p>把 <code>TAPE-0006</code> 移到 <code>E-02-01</code>；再对 <code>TAPE-0008</code> 登记退役。退役后再次尝试登记库位，会被拒绝。</p>
+    </li>
+    <li>
+      <h3>开始盘点（不复制目录）</h3>
+      <p>在“盘点”卡片点“开始盘点”。打开盘点页后，可以只按开始时的目录查带；此时手动移架、退役仍有效，但不会改变预期清单。</p>
+    </li>
+    <li>
+      <h3>盘点期间照常登记</h3>
+      <p>盘点页扫描 <code>TAPE-0003</code> 登记“找到”，结果会显示“已移架”；扫描 <code>TAPE-0022</code> 会登记为目录外。</p>
+    </li>
+    <li>
+      <h3>归并相邻两段</h3>
+      <p>回到首页，选择相邻段归并。归并会删掉被较新记录覆盖的条目。退役磁带即使更早的段里有库位，也不会重新出现。</p>
+    </li>
+    <li>
+      <h3>写盘失败照常保留</h3>
+      <p>点击“演示写盘失败”：返回错误，原两段不变，期间登记的变动仍在目录里。</p>
+    </li>
+    <li>
+      <h3>盘点结束再回收</h3>
+      <p>盘点中归并过的旧段因仍被快照引用而保留；结束盘点后点击“回收快照旧段”，旧段才会被删除。</p>
+    </li>
+  </ol>
+</section>
+
+<section class="card">
+  <h2>命令行复核</h2>
+<pre>curl -s http://localhost:5000/api/tapes/TAPE-0002
+curl -s -X POST http://localhost:5000/api/tapes/place \
+  -H 'Content-Type: application/json' \
+  -d '{"barcode":"TAPE-0006","shelf":"E-02-01"}'
+curl -s http://localhost:5000/api/segments</pre>
+  <p class="hint">自动化测试直接覆盖同样的核心逻辑：<code>python -m pytest -q</code>。</p>
+</section>
+
+{% endblock %}

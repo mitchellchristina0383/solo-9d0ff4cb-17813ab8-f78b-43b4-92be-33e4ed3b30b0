@@ -1,0 +1,23 @@
+services:
+  tape-library:
+    build: .
+    image: tape-library:local
+    container_name: tape-library
+    ports:
+      - "${TAPE_PORT:-5000}:5000"
+    environment:
+      TAPE_DATA_DIR: /data
+      TAPE_DEMO_MODE: "1"
+      TAPE_SEED_DEMO: "1"
+    volumes:
+      - tape-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/api/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+volumes:
+  tape-data:

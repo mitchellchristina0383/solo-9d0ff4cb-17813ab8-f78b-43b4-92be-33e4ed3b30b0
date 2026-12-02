@@ -1,0 +1,124 @@
+{% extends "base.html" %}
+{% block title %}盘点 {{ inventory.id }}{% endblock %}
+{% block content %}
+
+<section class="card">
+  <div class="card-head">
+    <h2>盘点 <code>{{ inventory.id }}</code></h2>
+    <div>
+      {% if not closed %}
+        <button id="inventory-close" class="danger">结束盘点</button>
+      {% else %}
+        <span class="pill sealed">已结束</span>
+        <button id="inventory-gc" class="secondary">回收快照旧段</button>
+      {% endif %}
+      <a class="button-link" href="{{ url_for('index') }}">返回目录</a>
+    </div>
+  </div>
+  <p class="hint">预期目录来自开始盘点时的段引用与 seq 栅栏（{{ inventory.snapshot.max_seq }}）；不复制整份目录。盘点期间的新登记只影响当前状态，不改变预期清单。</p>
+
+  <div class="stats">
+    <div><label>预期条码</label><strong>{{ stats.total }}</strong></div>
+    <div><label>已扫</label><strong>{{ stats.checked }}</strong></div>
+    <div><label>在架原位</label><strong>{{ stats.found }}</strong></div>
+    <div><label>已移架</label><strong>{{ stats.relocated }}</strong></div>
+    <div><label>未见</label><strong>{{ stats.missing }}</strong></div>
+    <div><label>盘点期间退役</label><strong>{{ stats.retired_since }}</strong></div>
+    <div><label>目录外</label><strong>{{ stats.extra }}</strong></div>
+    <div><label>未盘</label><strong>{{ stats.pending }}</strong></div>
+  </div>
+</section>
+
+{% if not closed %}
+<section class="grid two">
+  <div class="card">
+    <h2>扫描登记</h2>
+    <form id="check-form" class="stack">
+      <label>条码
+        <input name="barcode" id="check-barcode" placeholder="扫描或输入条码" autocomplete="off" required>
+      </label>
+      <div class="row">
+        <button type="submit" data-found="1">找到（在架）</button>
+        <button type="submit" data-found="0" class="secondary">登记未见</button>
+      </div>
+      <label>值班员
+        <input name="operator" value="值班员" maxlength="80">
+      </label>
+      <label>备注
+        <input name="note" maxlength="240" placeholder="可选">
+      </label>
+    </form>
+    <div id="check-result" class="result-box" hidden></div>
+
+    <h3>按开始时的目录查带</h3>
+    <form id="lookup-form" class="row">
+      <input name="barcode" id="lookup-barcode" placeholder="条码" autocomplete="off">
+      <button type="submit" class="secondary">查开始目录</button>
+    </form>
+    <div id="lookup-result" class="result-box" hidden></div>
+  </div>
+
+  <div class="card">
+    <h2>预期条目</h2>
+    <p class="hint">状态按最近一次扫描计算；“已移架”表示扫描时当前库位与开始目录不同。</p>
+    <ul class="checklist">
+      {% for row in expected %}
+        <li class="row-{{ row.status }}">
+          <code>{{ row.barcode }}</code>
+          <span class="shelf">{{ row.shelf }}</span>
+          <span class="pill {{ row.status }}">{{ row.status }}</span>
+          {% if row.check and row.check.current_shelf and row.check.current_shelf != row.shelf %}
+            <span class="meta">当前 {{ row.check.current_shelf }}</span>
+          {% endif %}
+        </li>
+      {% endfor %}
+    </ul>
+  </div>
+</section>
+
+{% if extras %}
+<section class="card">
+  <h2>目录外扫描</h2>
+  <p class="hint">这些条码不在开始盘点时的目录中；若后来登记了库位，会记录为目录外。</p>
+  <ul class="checklist">
+    {% for check in extras %}
+      <li class="row-unexpected">
+        <code>{{ check.barcode }}</code>
+        <span class="pill {{ check.result }}">{{ check.result }}</span>
+        <span class="meta">{{ check.ts }}</span>
+      </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+{% endif %}
+
+{% if closed %}
+<section class="card">
+  <h2>盘点结果</h2>
+  <p class="hint">盘点已结束，快照不再保护旧段；下次归并或点击“回收快照旧段”时会回收不再被引用的旧段。</p>
+  <table class="inventories">
+    <thead><tr><th>条码</th><th>开始库位</th><th>结果</th><th>扫描时当前库位</th><th>时间</th></tr></thead>
+    <tbody>
+      {% for row in expected %}
+        <tr>
+          <td><code>{{ row.barcode }}</code></td>
+          <td>{{ row.shelf }}</td>
+          <td><span class="pill {{ row.status }}">{{ row.status }}</span></td>
+          <td>{{ row.check.current_shelf if row.check else '—' }}</td>
+          <td>{{ row.check.ts if row.check else '—' }}</td>
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endif %}
+
+<script>
+  window.INV = {
+    id: "{{ inventory.id }}",
+    closed: {{ 'true' if closed else 'false' }},
+    lookupBase: "{{ url_for('api_inventory_lookup', inv_id=inventory.id, barcode='__BARCODE__') }}"
+  };
+</script>
+{% endblock %}
