@@ -11,6 +11,14 @@
     </form>
     <p class="hint">查询只读，不会改动目录。支持直接访问 <code>/tapes/&lt;条码&gt;</code>。</p>
 
+    {% if lookup %}
+      <p class="hint read-metric">
+        本次查带按条码索引定位，读取正文 <strong>{{ lookup.lines_read }}</strong> 行
+        （目录共 {{ summary.record_count }} 行记录；索引覆盖 {{ summary.index.barcode_count }} 个条码，只存定位信息）。
+        {% if lookup.rebuilt %}<span class="pill relocated">索引不一致，已自动重建</span>{% endif %}
+      </p>
+    {% endif %}
+
     {% if tape_not_found %}
       <div class="notice warn">目录中没有条码 <strong>{{ barcode }}</strong> 的任何记录。</div>
     {% endif %}
@@ -73,13 +81,21 @@
       <div><label>退役条码</label><strong>{{ summary.retired_count }}</strong></div>
       <div><label>进行中盘点</label><strong>{{ summary.open_inventory_count }}</strong></div>
       <div><label>最后序号</label><strong>{{ summary.last_seq }}</strong></div>
+      <div><label>索引条码</label><strong>{{ summary.index.barcode_count }}</strong></div>
     </div>
+    <p class="hint">
+      条码索引 <code>{{ summary.index.file }}</code>（{{ summary.index.size_bytes }} 字节）只存定位信息（段 + 字节偏移）；
+      查带按索引只读该条码的 JSONL 记录，不再扫遍所有段。旧目录首次启动会自动重建索引。
+    </p>
+    <form class="row" id="index-rebuild-form">
+      <button type="submit" class="secondary">重建索引（全量扫描一次）</button>
+    </form>
     {% if summary.warnings %}
       <div class="notice warn">
         {% for w in summary.warnings %}<p>{{ w }}</p>{% endfor %}
       </div>
     {% endif %}
-    <p class="hint">登记按顺序写入当前写入段（只追加）；查带总是按整个目录解析，退役为终态。</p>
+    <p class="hint">登记按顺序写入当前写入段（只追加）；查带按条码索引定位，退役为终态。</p>
   </div>
 </section>
 

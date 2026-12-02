@@ -144,3 +144,46 @@ def test_demo_reset(client):
     assert resp.status_code == 200
     assert c.get("/api/tapes/TAPE-0006").json["tape"]["shelf"] == "E-01-01"
     assert c.get("/api/summary").json["summary"]["segment_count"] == 4
+
+
+def test_home_lookup_form_shows_tape_and_lines_read(client):
+    c, _ = client
+    resp = c.get("/?barcode=TAPE-0002")
+    assert resp.status_code == 200
+    assert "A-04-03".encode() in resp.data
+    assert "读取正文".encode() in resp.data  # 本次查带读取的正文行数
+    # 未找到的条码也显示读量（0 行）
+    resp = c.get("/?barcode=NOPE")
+    assert resp.status_code == 200
+    assert "目录中没有条码".encode() in resp.data
+
+
+def test_api_lookup_reports_lines_read(client):
+    c, _ = client
+    resp = c.get("/api/tapes/TAPE-0002")
+    assert resp.status_code == 200
+    assert resp.json["lookup"]["lines_read"] == 3
+    assert resp.json["lookup"]["rebuilt"] is False
+
+    # 登记后下次查带立即可见，读量只算该条码的记录
+    c.post("/api/tapes/place", json={"barcode": "TAPE-0006", "shelf": "E-02-01"})
+    resp = c.get("/api/tapes/TAPE-0006")
+    assert resp.json["tape"]["shelf"] == "E-02-01"
+    assert resp.json["lookup"]["lines_read"] == 3
+
+    # 重建索引：全量扫描一次；之后查带仍只读该条码的记录
+    resp = c.post("/api/index/rebuild")
+    assert resp.status_code == 200
+    assert resp.json["result"]["lines_read"] == 39  # 38 行演示数据 + 1 行新登记
+    assert resp.json["result"]["barcode_count"] == 21
+    resp = c.get("/api/tapes/TAPE-0002")
+    assert resp.json["lookup"]["lines_read"] == 3
+
+
+def test_summary_exposes_index_status(client):
+    c, _ = client
+    summary = c.get("/api/summary").json["summary"]
+    assert summary["index"]["barcode_count"] == 21
+    assert summary["index"]["file"] == "index.json"
+    assert summary["index"]["size_bytes"] > 0
+    assert summary["record_count"] == 38

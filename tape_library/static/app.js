@@ -85,6 +85,22 @@
     });
   }
 
+  // ---- 首页：重建条码索引
+  const rebuildForm = document.getElementById("index-rebuild-form");
+  if (rebuildForm) {
+    rebuildForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      withBusy(rebuildForm.querySelector("button"), async () => {
+        try {
+          const data = await api("/api/index/rebuild", { method: "POST", body: "{}" });
+          const r = data.result;
+          notify("索引已重建：扫描正文 " + r.lines_read + " 行，定位 " + r.barcode_count + " 个条码；之后查带只读该条码的记录。");
+          setTimeout(() => location.reload(), 500);
+        } catch (error) { notify(error.message, true); }
+      });
+    });
+  }
+
   // ---- 首页：归并相邻两段
   document.querySelectorAll(".merge-btn").forEach((button) => {
     button.addEventListener("click", () => {

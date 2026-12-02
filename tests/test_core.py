@@ -360,3 +360,177 @@ def test_legacy_retire_before_location_in_history(seeded):
     tape = seeded.get_tape("TAPE-0013")
     assert [h["type"] for h in tape["history"]] == ["location", "retire"]
     assert tape["status"] == "retired"
+
+
+# ------------------------------------------------------------------ 条码索引
+
+
+def test_lookup_reads_only_barcode_lines(seeded):
+    lookup = seeded.lookup_tape("TAPE-0002")
+    assert lookup["tape"]["shelf"] == "A-04-03"
+    assert lookup["lines_read"] == 3  # 只读该条码的 3 条记录
+    assert lookup["rebuilt"] is False
+    total = sum(s["entry_count"] for s in seg(seeded))
+    assert total == 38
+    assert lookup["lines_read"] < total
+    # 未知条码一行正文都不用读
+    missing = seeded.lookup_tape("NOPE")
+    assert missing["tape"] is None
+    assert missing["lines_read"] == 0
+
+
+def test_index_file_stores_only_locations(seeded):
+    payload = json.loads((seeded.root / "index.json").read_text(encoding="utf-8"))
+    assert payload["version"] == 1
+    assert payload["barcodes"]
+    for refs in payload["barcodes"].values():
+        for ref in refs:
+            assert set(ref) == {"seg", "off"}  # 只有段与字节偏移
+    text = json.dumps(payload["barcodes"], ensure_ascii=False)
+    assert "A-04-03" not in text  # 索引不含库位内容
+    assert "shelf" not in text and "operator" not in text
+
+
+def test_lookup_reflects_registration_immediately(seeded):
+    seeded.place("TAPE-0006", "E-02-01", "值班员")
+    lookup = seeded.lookup_tape("TAPE-0006")
+    assert lookup["tape"]["shelf"] == "E-02-01"
+    assert lookup["lines_read"] == 3  # 2 条旧记录 + 1 条新登记
+    seeded.retire("TAPE-0006", "值班员")
+    lookup = seeded.lookup_tape("TAPE-0006")
+    assert lookup["tape"]["status"] == "retired"
+    assert lookup["lines_read"] == 4
+
+
+def test_lookup_and_place_during_merge_write(seeded):
+    s = seg(seeded)
+    results = {}
+
+    def do_merge():
+        results["merge"] = seeded.merge_adjacent(s[0]["id"], s[1]["id"], delay_seconds=0.4)
+
+    t = threading.Thread(target=do_merge)
+    t.start()
+    time.sleep(0.1)
+    # 归并写新段期间：查带与登记都能完成
+    lookup = seeded.lookup_tape("TAPE-0002")
+    assert lookup["tape"]["shelf"] == "A-04-03"
+    assert lookup["lines_read"] == 3
+    seeded.place("TAPE-0003", "C-09-09", "值班员")
+    t.join()
+    assert "merge" in results
+    # 归并提交后历史以新清单为准：被覆盖的旧记录不再出现
+    assert [h["seq"] for h in seeded.get_tape("TAPE-0002")["history"]] == [33, 36]
+    # 期间登记的记录仍然可查；段 2 中未被覆盖的记录随归并保留
+    tape3 = seeded.get_tape("TAPE-0003")
+    assert tape3["shelf"] == "C-09-09"
+    assert [h["seq"] for h in tape3["history"]] == [15, 39]
+
+
+def test_merge_failure_keeps_index_and_new_records(seeded):
+    s = seg(seeded)
+    seeded.place("TAPE-0006", "E-02-01", "值班员")
+    with pytest.raises(MergeWriteError):
+        seeded.merge_adjacent(s[0]["id"], s[1]["id"], simulate_failure=True)
+    lookup = seeded.lookup_tape("TAPE-0006")
+    assert lookup["tape"]["shelf"] == "E-02-01"
+    assert lookup["lines_read"] == 3
+    assert lookup["rebuilt"] is False
+    # 失败后再归并成功，历史仍以新清单为准
+    seeded.merge_adjacent(s[0]["id"], s[1]["id"])
+    assert seeded.get_tape("TAPE-0006")["shelf"] == "E-02-01"
+
+
+def test_old_catalog_without_index_works_directly(tmpdir):
+    lib_dir = tmpdir / "data"
+    seed_demo_data(lib_dir)  # 旧目录：没有 index.json
+    assert not (lib_dir / "index.json").exists()
+    lib = TapeLibrary(lib_dir)
+    assert (lib_dir / "index.json").exists()  # 首次启动自动重建
+    lookup = lib.lookup_tape("TAPE-0002")
+    assert lookup["tape"]["shelf"] == "A-04-03"
+    assert lookup["lines_read"] == 3
+
+
+def test_restart_with_fresh_index_skips_full_scan(tmpdir, monkeypatch):
+    lib_dir = tmpdir / "data"
+    seed_demo_data(lib_dir)
+    TapeLibrary(lib_dir).place("TAPE-0006", "E-02-01", "值班员")
+
+    def boom(self, seg, path=None):
+        raise AssertionError("索引新鲜时启动不应再扫描段文件")
+
+    monkeypatch.setattr(TapeLibrary, "_scan_segment", boom)
+    reopened = TapeLibrary(lib_dir)
+    assert reopened.get_tape("TAPE-0006")["shelf"] == "E-02-01"
+    assert reopened.summary()["record_count"] == 39
+
+
+def test_restart_with_stale_index_rebuilds(tmpdir):
+    lib_dir = tmpdir / "data"
+    seed_demo_data(lib_dir)
+    lib = TapeLibrary(lib_dir)
+    lib.place("TAPE-0006", "E-02-01", "值班员")
+    # 索引文件损坏 → 启动时全量重建
+    (lib_dir / "index.json").write_text("{not json", encoding="utf-8")
+    reopened = TapeLibrary(lib_dir)
+    assert reopened.get_tape("TAPE-0006")["shelf"] == "E-02-01"
+    # 段文件被外部追加（指纹字节数变化）→ 启动时重建并读到新记录
+    active = [s for s in seg(reopened) if s["status"] == "active"][-1]
+    with open(lib_dir / "segments" / active["file"], "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"seq": 999, "ts": "2026-12-02T00:00:00+00:00", "type": "location",
+                             "barcode": "TAPE-0001", "shelf": "Z-99-99", "operator": "外部"}) + "\n")
+    reopened2 = TapeLibrary(lib_dir)
+    assert reopened2.get_tape("TAPE-0001")["shelf"] == "Z-99-99"
+
+
+def test_lookup_self_heals_inconsistent_index(seeded):
+    # 偏移越界 → 自动重建后回答正确
+    refs = seeded._index["TAPE-0002"]
+    seeded._index["TAPE-0002"] = [(refs[0][0], 10 ** 9)]
+    lookup = seeded.lookup_tape("TAPE-0002")
+    assert lookup["rebuilt"] is True
+    assert lookup["tape"]["shelf"] == "A-04-03"
+    # 偏移指向别的条码的记录 → 条码校验不一致 → 自动重建
+    seeded._index["TAPE-0001"] = [seeded._index["TAPE-0002"][0]]
+    lookup = seeded.lookup_tape("TAPE-0001")
+    assert lookup["rebuilt"] is True
+    assert lookup["tape"]["shelf"] == "A-01-01"
+
+
+def test_summary_counts_match_full_scan(seeded):
+    def full_scan_counts(lib):
+        eff = lib._effective(lib._live_entries_locked())
+        return (
+            sum(1 for v in eff.values() if v["status"] == "placed"),
+            sum(1 for v in eff.values() if v["status"] == "retired"),
+        )
+
+    assert (seeded.summary()["placed_count"], seeded.summary()["retired_count"]) == full_scan_counts(seeded)
+    seeded.place("TAPE-0100", "N-01-01", "值班员")
+    seeded.retire("TAPE-0005", "值班员")
+    s = seg(seeded)
+    seeded.merge_adjacent(s[0]["id"], s[1]["id"])
+    summary = seeded.summary()
+    assert (summary["placed_count"], summary["retired_count"]) == full_scan_counts(seeded)
+    assert summary["record_count"] == len(seeded._live_entries_locked())
+    assert summary["barcode_count"] == summary["placed_count"] + summary["retired_count"]
+    assert summary["index"]["barcode_count"] == summary["barcode_count"]
+
+
+def test_lookup_read_volume_independent_of_catalog_size(tmpdir):
+    """目录变大后：查带读量只跟该条码的记录数有关，与目录总量无关。"""
+    lib = TapeLibrary(tmpdir / "data")
+    for i in range(600):
+        lib.place(f"BULK-{i:05d}", f"S-{i % 40:02d}-01", "值班员")
+    lib.seal_active()
+    for i in range(0, 600, 2):
+        lib.place(f"BULK-{i:05d}", f"S-{i % 40:02d}-02", "值班员")
+    assert lib.summary()["record_count"] == 900
+    lookup = lib.lookup_tape("BULK-00100")
+    assert lookup["lines_read"] == 2
+    assert [h["shelf"] for h in lookup["tape"]["history"]] == ["S-20-01", "S-20-02"]
+    # 重启（索引新鲜，直接装载）后读量不变
+    reopened = TapeLibrary(tmpdir / "data")
+    assert reopened.lookup_tape("BULK-00100")["lines_read"] == 2
+    assert reopened.lookup_tape("BULK-00001")["lines_read"] == 1

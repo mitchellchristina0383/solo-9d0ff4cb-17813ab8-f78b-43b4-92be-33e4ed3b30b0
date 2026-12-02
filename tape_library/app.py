@@ -54,41 +54,36 @@ def create_app(data_dir: str | os.PathLike[str] | None = None) -> Flask:
         return {"demo_mode": app.config["DEMO_MODE"]}
 
     # ------------------------------------------------------------------ 页面
-    @app.get("/")
-    def index():
+    def render_index_page(barcode: str = "", lookup: dict | None = None):
         library = get_library()
-        summary = library.summary()
-        segments = library.list_segments()
-        pairs = library.adjacent_pairs()
-        inventories = library.list_inventories()
+        tape = lookup["tape"] if lookup else None
         return render_template(
             "index.html",
-            summary=summary,
-            segments=segments,
-            pairs=pairs,
-            inventories=inventories,
-            barcode=request.args.get("barcode", ""),
-            tape=None,
+            summary=library.summary(),
+            segments=library.list_segments(),
+            pairs=library.adjacent_pairs(),
+            inventories=library.list_inventories(),
+            barcode=barcode,
+            tape=tape,
+            tape_not_found=lookup is not None and tape is None,
+            lookup=lookup,
         )
+
+    @app.get("/")
+    def index():
+        barcode = request.args.get("barcode", "").strip()
+        lookup = None
+        if barcode:
+            try:
+                lookup = get_library().lookup_tape(barcode)
+            except TapeError:
+                lookup = None  # 非法条码：照常渲染页面，由表单提示重新输入
+        return render_index_page(barcode, lookup)
 
     @app.get("/tapes/<barcode>")
     def tape_page(barcode: str):
-        library = get_library()
-        tape = library.get_tape(barcode)
-        summary = library.summary()
-        segments = library.list_segments()
-        pairs = library.adjacent_pairs()
-        inventories = library.list_inventories()
-        return render_template(
-            "index.html",
-            summary=summary,
-            segments=segments,
-            pairs=pairs,
-            inventories=inventories,
-            barcode=barcode,
-            tape=tape,
-            tape_not_found=tape is None,
-        )
+        lookup = get_library().lookup_tape(barcode)
+        return render_index_page(barcode, lookup)
 
     @app.get("/inventories/<inv_id>")
     def inventory_page(inv_id: str):
@@ -116,10 +111,16 @@ def create_app(data_dir: str | os.PathLike[str] | None = None) -> Flask:
     @app.get("/api/tapes/<barcode>")
     def api_tape(barcode: str):
         library = get_library()
-        tape = library.get_tape(barcode)
-        if tape is None:
-            return jsonify({"ok": False, "error": "目录中没有该条码。"}), 404
-        return jsonify({"ok": True, "tape": tape})
+        lookup = library.lookup_tape(barcode)
+        meta = {"lines_read": lookup["lines_read"], "rebuilt": lookup["rebuilt"]}
+        if lookup["tape"] is None:
+            return jsonify({"ok": False, "error": "目录中没有该条码。", "lookup": meta}), 404
+        return jsonify({"ok": True, "tape": lookup["tape"], "lookup": meta})
+
+    @app.post("/api/index/rebuild")
+    def api_index_rebuild():
+        library = get_library()
+        return jsonify({"ok": True, "result": library.rebuild_index()})
 
     # ------------------------------------------------------------------ 登记 API
     @app.post("/api/tapes/place")

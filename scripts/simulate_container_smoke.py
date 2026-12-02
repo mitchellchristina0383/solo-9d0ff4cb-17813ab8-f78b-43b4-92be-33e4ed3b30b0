@@ -46,7 +46,7 @@ def main() -> int:
             body = resp.read().decode("utf-8")
         print("index:", resp.status, "bytes:", len(body))
         with urllib.request.urlopen("http://127.0.0.1:5055/api/tapes/TAPE-0002", timeout=5) as resp:
-            print("tape api:", resp.status, resp.read().decode("utf-8")[:120])
+            print("tape api:", resp.status, resp.read().decode("utf-8")[:200])
         req = urllib.request.Request(
             "http://127.0.0.1:5055/api/tapes/place",
             data=b'{"barcode":"TAPE-0006","shelf":"E-02-01"}',
@@ -55,6 +55,20 @@ def main() -> int:
         )
         with urllib.request.urlopen(req, timeout=5) as resp:
             print("place api:", resp.status, resp.read().decode("utf-8")[:120])
+        # 登记后下次查带立即可见；读量只算该条码的记录
+        with urllib.request.urlopen("http://127.0.0.1:5055/api/tapes/TAPE-0006", timeout=5) as resp:
+            print("tape after place:", resp.status, resp.read().decode("utf-8")[:200])
+        # 查带页（/）直接显示磁带与本次读取行数
+        with urllib.request.urlopen("http://127.0.0.1:5055/?barcode=TAPE-0006", timeout=5) as resp:
+            page = resp.read().decode("utf-8")
+        assert "读取正文" in page and "E-02-01" in page, "查带页未显示读量或新库位"
+        print("lookup page: shows shelf E-02-01 and lines-read metric")
+        # 重建索引：全量扫描一次，之后查带仍只读该条码的记录
+        req = urllib.request.Request("http://127.0.0.1:5055/api/index/rebuild", data=b"{}", method="POST")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            print("index rebuild:", resp.status, resp.read().decode("utf-8")[:160])
+        with urllib.request.urlopen("http://127.0.0.1:5055/api/summary", timeout=5) as resp:
+            print("summary:", resp.read().decode("utf-8")[:220])
         return 0
     finally:
         proc.terminate()

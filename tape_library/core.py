@@ -5,6 +5,9 @@
 - 位置登记、退役各追加一行；条码状态按 seq 解析，退役是终态。
 - 盘点开始只记录段引用 + seq 栅栏，不复制目录条目。
 - 归并两段时写出新段，原子替换清单后才回收旧段；盘点快照引用的旧段保留到盘点结束。
+- 条码索引（index.json）只存定位信息（条码 → 段 + 字节偏移）：查带按索引只读该条码
+  对应的 JSONL 记录，不再扫遍所有段。索引是派生物：旧目录没有索引时启动自动全量重建，
+  运行中随登记 / 归并增量维护；索引与磁盘不一致时查带会自动重建后重试。
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ TYPE_LOCATION = "location"
 TYPE_RETIRE = "retire"
 
 STATE_VERSION = 1
+INDEX_VERSION = 1
 
 
 class TapeError(Exception):
@@ -54,12 +58,18 @@ class TapeLibrary:
         self.segments_dir = self.root / "segments"
         self.inventories_dir = self.root / "inventories"
         self.state_path = self.root / "state.json"
+        self.index_path = self.root / "index.json"
         self.lock = threading.RLock()
         self.segment_max_entries = segment_max_entries
         self.warnings: list[str] = []
         # 归并期间已写盘但尚未提交清单的新段，防止并发的旧段回收误删。
         self._pending_segments: set[str] = set()
         self._protecting_inv_id: str = ""
+        # 条码索引：条码 -> [(段 id, 字节偏移)]，按 seq 有序；只存定位信息。
+        self._index: dict[str, list[tuple[str, int]]] = {}
+        # 在架 / 退役条码计数：随登记增量维护，summary 不必再扫全目录。
+        self._placed_count = 0
+        self._retired_count = 0
         self._ensure_storage()
         self._state = self._load_or_init_state()
         self._recover()
@@ -109,7 +119,12 @@ class TapeLibrary:
             raise
 
     def _save_state(self, state: dict[str, Any] | None = None) -> None:
-        self._write_json_atomic(self.state_path, state if state is not None else self._state)
+        if state is None:
+            state = self._state
+        # 在架 / 退役计数与清单一同落盘：索引新鲜时启动可直接装载，无需全量扫描。
+        state["placed_count"] = self._placed_count
+        state["retired_count"] = self._retired_count
+        self._write_json_atomic(self.state_path, state)
 
     def _load_or_init_state(self) -> dict[str, Any]:
         if self.state_path.exists():
@@ -155,13 +170,10 @@ class TapeLibrary:
                 segs = [s for s in segs if s is not seg] + [seg]
             self._state["segments"] = segs
 
-            max_seq = 0
-            for seg in segs:
-                entries = self._read_segment_entries(seg)
-                seg["entry_count"] = len(entries)
-                for entry in entries:
-                    max_seq = max(max_seq, int(entry.get("seq", 0)))
-            self._state["last_seq"] = max(int(self._state.get("last_seq", 0)), max_seq)
+            # 索引指纹与清单一致（含计数器）时直接装载索引；否则全量扫描段文件重建索引，
+            # 同时校准条目计数与 last_seq。旧目录没有 index.json，首次启动走重建路径。
+            if not self._try_load_index_locked():
+                self._rebuild_index_locked()
 
             # 为重启前仍在进行中的盘点补齐段保护（启动时若快照段仍存在）。
             for inv in self._state.get("inventories", []):
@@ -190,27 +202,260 @@ class TapeLibrary:
                     pass
             self._save_state()
 
-    def _read_segment_entries(self, seg: dict[str, Any], path: Path | None = None) -> list[dict[str, Any]]:
+    def _scan_segment(
+        self, seg: dict[str, Any], path: Path | None = None
+    ) -> tuple[list[tuple[int, dict[str, Any]]], int]:
+        """扫描段文件，返回 ([(字节偏移, 记录)], 读取的正文行数)。偏移用于条码索引定位。"""
         path = path or self._segment_path(seg)
-        entries: list[dict[str, Any]] = []
+        results: list[tuple[int, dict[str, Any]]] = []
+        lines = 0
         try:
-            with open(path, encoding="utf-8") as fh:
-                for lineno, line in enumerate(fh, 1):
-                    raw = line.strip()
+            with open(path, "rb") as fh:
+                while True:
+                    offset = fh.tell()
+                    raw = fh.readline()
                     if not raw:
+                        break
+                    lines += 1
+                    try:
+                        text = raw.decode("utf-8")
+                    except UnicodeDecodeError:
+                        self.warnings.append(f"{seg['id']}:{lines} 存在不完整记录，已跳过")
+                        continue
+                    stripped = text.strip()
+                    if not stripped:
                         continue
                     try:
-                        entry = json.loads(raw)
+                        entry = json.loads(stripped)
                     except json.JSONDecodeError:
-                        self.warnings.append(f"{seg['id']}:{lineno} 存在不完整记录，已跳过")
+                        self.warnings.append(f"{seg['id']}:{lines} 存在不完整记录，已跳过")
                         continue
                     if not isinstance(entry, dict) or "seq" not in entry or "type" not in entry:
-                        self.warnings.append(f"{seg['id']}:{lineno} 记录结构无效，已跳过")
+                        self.warnings.append(f"{seg['id']}:{lines} 记录结构无效，已跳过")
                         continue
-                    entries.append(entry)
+                    results.append((offset, entry))
         except FileNotFoundError:
             raise TapeError(f"段文件缺失：{path.name}")
-        return entries
+        return results, lines
+
+    def _read_segment_entries(self, seg: dict[str, Any], path: Path | None = None) -> list[dict[str, Any]]:
+        entries, _ = self._scan_segment(seg, path)
+        return [entry for _, entry in entries]
+
+    # ------------------------------------------------------------------ 条码索引
+    def _segment_size(self, seg: dict[str, Any]) -> int:
+        try:
+            return self._segment_path(seg).stat().st_size
+        except OSError:
+            return 0
+
+    def _index_fingerprint(self) -> list[dict[str, Any]]:
+        """清单指纹：段 id / 文件 / 条目数 / 字节数。任一变化都说明索引已过期。"""
+        return [
+            {
+                "id": seg["id"],
+                "file": seg["file"],
+                "entry_count": int(seg.get("entry_count", 0)),
+                "size_bytes": self._segment_size(seg),
+            }
+            for seg in self._state["segments"]
+        ]
+
+    def _persist_index_locked(self) -> None:
+        """把内存索引原子写盘。索引只存定位信息（段 + 字节偏移），不含任何记录内容。"""
+        payload = {
+            "version": INDEX_VERSION,
+            "built_at": _now(),
+            "last_seq": int(self._state.get("last_seq", 0)),
+            "segments": self._index_fingerprint(),
+            "barcodes": {
+                barcode: [{"seg": seg_id, "off": offset} for seg_id, offset in refs]
+                for barcode, refs in sorted(self._index.items())
+            },
+        }
+        self._write_json_atomic(self.index_path, payload)
+
+    def _persist_index_safe(self) -> None:
+        """索引是派生物：写盘失败只告警，重启时会按指纹失效自动重建。"""
+        try:
+            self._persist_index_locked()
+        except OSError as exc:
+            self.warnings.append(f"索引文件写盘失败（重启时会自动重建）：{exc}")
+
+    def _try_load_index_locked(self) -> bool:
+        """索引文件指纹与当前清单一致时装载索引，跳过全量扫描；否则返回 False。"""
+        placed = self._state.get("placed_count")
+        retired = self._state.get("retired_count")
+        if placed is None or retired is None:
+            return False  # 旧目录的 state.json 没有计数器，必须扫描一次
+        try:
+            with open(self.index_path, encoding="utf-8") as fh:
+                payload = json.load(fh)
+        except (OSError, ValueError):
+            return False
+        if not isinstance(payload, dict) or payload.get("version") != INDEX_VERSION:
+            return False
+        if int(payload.get("last_seq", -1)) != int(self._state.get("last_seq", -2)):
+            return False
+        manifest = self._state["segments"]
+        stored = payload.get("segments")
+        if not isinstance(stored, list) or len(stored) != len(manifest):
+            return False
+        for stored_seg, seg in zip(stored, manifest):
+            if not isinstance(stored_seg, dict):
+                return False
+            if stored_seg.get("id") != seg.get("id") or stored_seg.get("file") != seg.get("file"):
+                return False
+            if int(stored_seg.get("entry_count", -1)) != int(seg.get("entry_count", -2)):
+                return False
+            if int(stored_seg.get("size_bytes", -1)) != self._segment_size(seg):
+                return False
+        barcodes = payload.get("barcodes")
+        if not isinstance(barcodes, dict):
+            return False
+        seg_ids = {seg["id"] for seg in manifest}
+        index: dict[str, list[tuple[str, int]]] = {}
+        for barcode, refs in barcodes.items():
+            if not isinstance(refs, list):
+                return False
+            clean: list[tuple[str, int]] = []
+            for ref in refs:
+                if not isinstance(ref, dict):
+                    return False
+                seg_id = ref.get("seg")
+                offset = ref.get("off")
+                if seg_id not in seg_ids or not isinstance(offset, int) or offset < 0:
+                    return False
+                clean.append((seg_id, offset))
+            if clean:
+                index[str(barcode)] = clean
+        self._index = index
+        self._placed_count = int(placed)
+        self._retired_count = int(retired)
+        return True
+
+    def _rebuild_index_locked(self) -> int:
+        """全量扫描段文件重建索引，同时校准条目计数、last_seq 与在架/退役统计。
+
+        返回扫描的正文行数。
+        """
+        index: dict[str, list[tuple[str, int]]] = {}
+        all_entries: list[dict[str, Any]] = []
+        max_seq = 0
+        lines = 0
+        for seg in self._state["segments"]:
+            scanned, seg_lines = self._scan_segment(seg)
+            lines += seg_lines
+            seg["entry_count"] = len(scanned)
+            for offset, entry in scanned:
+                all_entries.append(entry)
+                max_seq = max(max_seq, int(entry.get("seq", 0)))
+                barcode = entry.get("barcode")
+                if barcode:
+                    index.setdefault(barcode, []).append((seg["id"], offset))
+        self._state["last_seq"] = max(int(self._state.get("last_seq", 0)), max_seq)
+        effective = self._effective(all_entries)
+        self._placed_count = sum(1 for view in effective.values() if view["status"] == "placed")
+        self._retired_count = sum(1 for view in effective.values() if view["status"] == "retired")
+        self._index = index
+        self._persist_index_safe()
+        return lines
+
+    def _read_barcode_entries_locked(self, barcode: str) -> tuple[list[dict[str, Any]], int]:
+        """按索引只读该条码对应的 JSONL 记录，返回 (记录, 读取的正文行数)。
+
+        每读一行都校验条码一致；索引与磁盘不一致时抛错，由调用方重建索引后重试。
+        """
+        refs = self._index.get(barcode)
+        if not refs:
+            return [], 0
+        seg_files = {seg["id"]: seg["file"] for seg in self._state["segments"]}
+        entries: list[dict[str, Any]] = []
+        lines = 0
+        for seg_id, offset in refs:
+            file_name = seg_files.get(seg_id)
+            if file_name is None:
+                raise TapeError("索引引用了清单之外的段，需要重建。")
+            path = self.segments_dir / file_name
+            with open(path, "rb") as fh:
+                fh.seek(offset)
+                raw = fh.readline()
+            lines += 1
+            if not raw:
+                raise TapeError("索引定位超出段文件末尾，需要重建。")
+            entry = json.loads(raw.decode("utf-8").strip())
+            if not isinstance(entry, dict) or entry.get("barcode") != barcode:
+                raise TapeError("索引定位与段内容不一致，需要重建。")
+            entries.append(entry)
+        return entries, lines
+
+    def _entries_for_barcode_locked(self, barcode: str) -> tuple[list[dict[str, Any]], int, bool]:
+        """按索引读取该条码的记录；发现不一致时全量重建索引并重试一次。
+
+        返回 (记录, 本次读取的正文行数, 是否触发了重建)。
+        """
+        try:
+            entries, lines = self._read_barcode_entries_locked(barcode)
+            return entries, lines, False
+        except (OSError, ValueError, TapeError):
+            scanned = self._rebuild_index_locked()
+            self._save_state()
+            entries, lines = self._read_barcode_entries_locked(barcode)
+            return entries, scanned + lines, True
+
+    def _current_status_locked(self, barcode: str) -> dict[str, Any] | None:
+        """按索引解析单个条码的当前状态（登记校验用，不再扫全目录）。"""
+        entries, _, _ = self._entries_for_barcode_locked(barcode)
+        if not entries:
+            return None
+        return self._effective(entries).get(barcode)
+
+    def _index_replace_segments_locked(
+        self,
+        old_ids: set[str],
+        new_id: str,
+        new_refs: dict[str, list[int]],
+    ) -> None:
+        """归并提交后切换索引：旧两段的定位按原 seq 位置整体替换为新段定位。"""
+        affected = set(new_refs)
+        for barcode, refs in self._index.items():
+            if any(seg_id in old_ids for seg_id, _ in refs):
+                affected.add(barcode)
+        for barcode in affected:
+            refs = self._index.get(barcode, [])
+            updated: list[tuple[str, int]] = []
+            inserted = False
+            for seg_id, offset in refs:
+                if seg_id in old_ids:
+                    if not inserted:
+                        updated.extend((new_id, off) for off in new_refs.get(barcode, []))
+                        inserted = True
+                else:
+                    updated.append((seg_id, offset))
+            if not inserted:
+                updated.extend((new_id, off) for off in new_refs.get(barcode, []))
+            if updated:
+                self._index[barcode] = updated
+            else:
+                self._index.pop(barcode, None)
+
+    def _index_status_locked(self) -> dict[str, Any]:
+        try:
+            size = self.index_path.stat().st_size
+        except OSError:
+            size = 0
+        return {"file": self.index_path.name, "barcode_count": len(self._index), "size_bytes": size}
+
+    def rebuild_index(self) -> dict[str, Any]:
+        """全量扫描段文件重建条码索引（旧目录首次使用 / 索引不一致时也会自动触发）。"""
+        with self.lock:
+            lines = self._rebuild_index_locked()
+            self._save_state()
+            return {
+                "lines_read": lines,
+                "barcode_count": len(self._index),
+                "segment_count": len(self._state["segments"]),
+            }
 
     # ------------------------------------------------------------------ 查询辅助
     def _segments(self) -> list[dict[str, Any]]:
@@ -334,17 +579,16 @@ class TapeLibrary:
     # ------------------------------------------------------------------ 对外查询
     def summary(self) -> dict[str, Any]:
         with self.lock:
-            entries = self._live_entries_locked()
-            eff = self._effective(entries)
             segs = self._segments()
             return {
                 "segment_count": len(segs),
-                "record_count": len(entries),
-                "placed_count": sum(1 for v in eff.values() if v["status"] == "placed"),
-                "retired_count": sum(1 for v in eff.values() if v["status"] == "retired"),
-                "barcode_count": len(eff),
+                "record_count": sum(int(seg.get("entry_count", 0)) for seg in segs),
+                "placed_count": self._placed_count,
+                "retired_count": self._retired_count,
+                "barcode_count": len(self._index),
                 "open_inventory_count": sum(1 for i in self._state["inventories"] if i["status"] == "open"),
                 "last_seq": int(self._state.get("last_seq", 0)),
+                "index": self._index_status_locked(),
                 "warnings": list(self.warnings),
             }
 
@@ -380,26 +624,29 @@ class TapeLibrary:
                 pairs.append({"left": left["id"], "right": right["id"], "eligible": eligible})
             return pairs
 
-    def get_tape(self, barcode: str) -> dict[str, Any] | None:
+    def lookup_tape(self, barcode: str) -> dict[str, Any]:
+        """按条码索引定位查带：只读该条码对应的 JSONL 记录，并统计本次读取的正文行数。"""
         barcode = _clean_barcode(barcode)
         with self.lock:
-            entries = self._live_entries_locked()
-            eff = self._effective(entries)
-            status = eff.get(barcode)
-            if status is None:
-                return None
-            history = [e for e in entries if e.get("barcode") == barcode]
-            status = dict(status)
-            status["history"] = history
-            return status
+            entries, lines, rebuilt = self._entries_for_barcode_locked(barcode)
+            tape = None
+            if entries:
+                entries.sort(key=lambda e: int(e.get("seq", 0)))
+                status = self._effective(entries).get(barcode)
+                if status is not None:
+                    tape = dict(status)
+                    tape["history"] = entries
+            return {"tape": tape, "lines_read": lines, "rebuilt": rebuilt}
+
+    def get_tape(self, barcode: str) -> dict[str, Any] | None:
+        return self.lookup_tape(barcode)["tape"]
 
     def place(self, barcode: str, shelf: str, operator: str = "") -> dict[str, Any]:
         barcode = _clean_barcode(barcode)
         shelf = _clean_text(shelf, "库位", 80)
         operator = _clean_optional(operator, 80)
         with self.lock:
-            eff = self._effective(self._live_entries_locked())
-            current = eff.get(barcode)
+            current = self._current_status_locked(barcode)
             if current and current["status"] == "retired":
                 raise TapeError("该磁带已退役，退役为终态，不能重新登记库位。")
             entry = self._append_locked(
@@ -408,7 +655,8 @@ class TapeLibrary:
                     "barcode": barcode,
                     "shelf": shelf,
                     "operator": operator or "值班员",
-                }
+                },
+                prior=current,
             )
             return entry
 
@@ -417,8 +665,7 @@ class TapeLibrary:
         operator = _clean_optional(operator, 80)
         note = _clean_optional(note, 240, required=False)
         with self.lock:
-            eff = self._effective(self._live_entries_locked())
-            current = eff.get(barcode)
+            current = self._current_status_locked(barcode)
             if current is None:
                 raise TapeError("该条码在目录中没有任何登记，不能退役。")
             if current["status"] == "retired":
@@ -429,11 +676,12 @@ class TapeLibrary:
                     "barcode": barcode,
                     "operator": operator or "值班员",
                     "note": note,
-                }
+                },
+                prior=current,
             )
             return entry
 
-    def _append_locked(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def _append_locked(self, payload: dict[str, Any], prior: dict[str, Any] | None = None) -> dict[str, Any]:
         active = self._active()
         if self.segment_max_entries and int(active.get("entry_count", 0)) >= int(self.segment_max_entries):
             self._seal_active_locked()
@@ -447,13 +695,29 @@ class TapeLibrary:
             **{k: v for k, v in payload.items() if k not in ("type", "barcode")},
         }
         path = self._segment_path(active)
+        try:
+            offset = path.stat().st_size
+        except OSError:
+            offset = 0
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
             fh.flush()
             os.fsync(fh.fileno())
         self._state["last_seq"] = seq
         active["entry_count"] = int(active.get("entry_count", 0)) + 1
+        # 索引只追加定位信息（段 + 偏移）；在架/退役计数同步更新，下次查带立即可见。
+        self._index.setdefault(entry["barcode"], []).append((active["id"], offset))
+        if payload["type"] == TYPE_LOCATION:
+            if prior is None:
+                self._placed_count += 1
+        elif payload["type"] == TYPE_RETIRE:
+            if prior is not None and prior.get("status") == "placed":
+                self._placed_count -= 1
+                self._retired_count += 1
+            elif prior is None:
+                self._retired_count += 1
         self._save_state()
+        self._persist_index_safe()
         return entry
 
     # ------------------------------------------------------------------ 段封存 / 归并
@@ -465,6 +729,8 @@ class TapeLibrary:
         self._create_segment_file(new_seg)
         self._state["segments"].append(new_seg)
         self._save_state()
+        # 清单多了新写入段，索引指纹随之更新（索引内容不变）。
+        self._persist_index_safe()
         return active
 
     def seal_active(self) -> dict[str, Any]:
@@ -561,10 +827,18 @@ class TapeLibrary:
         self._pending_segments.add(new_id)
         tmp_path = self.segments_dir / f"{new_id}.jsonl.tmp"
         final_path = self.segments_dir / f"{new_id}.jsonl"
+        # 写新段时记录每条记录的字节偏移，提交时用于把索引切换到新段。
+        new_refs: dict[str, list[int]] = {}
         try:
-            with open(tmp_path, "w", encoding="utf-8") as fh:
+            offset = 0
+            with open(tmp_path, "wb") as fh:
                 for entry in kept:
-                    fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                    data = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
+                    fh.write(data)
+                    barcode = entry.get("barcode")
+                    if barcode:
+                        new_refs.setdefault(barcode, []).append(offset)
+                    offset += len(data)
                 fh.flush()
                 os.fsync(fh.fileno())
             if delay_seconds:
@@ -606,6 +880,10 @@ class TapeLibrary:
                 self._safe_unlink(final_path)
                 raise MergeWriteError(f"归并清单提交失败，沿用原段：{exc}") from exc
             self._state = new_state
+            # 索引随清单一同切换：旧两段的定位替换为新段定位，被归并删除的记录不再可查；
+            # 归并期间落到写入段的登记不受影响，仍可查到。
+            self._index_replace_segments_locked({left_id, right_id}, new_id, new_refs)
+            self._persist_index_safe()
             self._pending_segments.discard(new_id)
             reclaimed = self._gc_locked()
 
